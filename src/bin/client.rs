@@ -8,7 +8,7 @@ const SERVER_ADDR: &str = "127.0.0.1:7878";
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
     let stream = TcpStream::connect(SERVER_ADDR).await?;
-    println!("✅ Connected to server {}.", SERVER_ADDR);
+println!(" Connected to server {}.", SERVER_ADDR);
     print_help();
 
     let (read_half, mut write_half) = stream.into_split();
@@ -25,7 +25,6 @@ async fn main() -> std::io::Result<()> {
         std::io::stdout().flush()?;
 
         tokio::select! {
-            // کاربر توی ترمینال یه چیزی تایپ کرد
             result = stdin.read_line(&mut user_input) => {
                 let bytes_read = result?;
                 if bytes_read == 0 { break; }
@@ -40,20 +39,19 @@ async fn main() -> std::io::Result<()> {
                         write_half.write_all(json.as_bytes()).await?;
                         write_half.write_all(b"\n").await?;
                     }
-                    None => println!("❓ Unknown command. Type /help."),
+                  None => println!(" Unknown or incomplete command. Type /help."),
                 }
             }
 
-            // سرور یه پیام جدید فرستاد (چه پاسخ درخواست خودمون، چه پیام دیگران)
             result = server_reader.read_line(&mut server_line) => {
                 let bytes_read = result?;
                 if bytes_read == 0 {
-                    println!("Server closed the connection.");
+                  println!("The server closed the connection.");
                     break;
                 }
                 match serde_json::from_str::<Response>(server_line.trim()) {
                     Ok(resp) => print_response(resp),
-                    Err(_) => println!("⚠️  Received invalid response from server."),
+                    Err(_) => println!(" Invalid response received from the server."),
                 }
                 server_line.clear();
             }
@@ -66,18 +64,19 @@ async fn main() -> std::io::Result<()> {
 fn print_help() {
     println!(
         "\nCommands:\n\
-         \x20 /register <user> <pass>   sign up\n\
-         \x20 /login <user> <pass>      log in\n\
-         \x20 /creategroup <name>       create a new group\n\
-         \x20 /join <room_id>           join a group\n\
-         \x20 /rooms                    list groups\n\
-         \x20 /group <room_id> <text>   send a message to a group\n\
-         \x20 /dm <user> <text>         private message\n\
-         \x20 /help                     show this help\n\
-         \x20 /quit                     quit\n"
+         \x20 /register <user> <pass>        Register a new account\n\
+         \x20 /login <user> <pass>           Log in\n\
+         \x20 /creategroup <name>            Create a new group\n\
+         \x20 /createchannel <name>          Create a new channel\n\
+         \x20 /join <room_id>                Join a group or follow a channel\n\
+         \x20 /rooms                         List all groups and channels\n\
+         \x20 /msg <room_id> <message>       Send a message to a group or channel\n\
+         \x20 /grant <room_id> <user>        Allow a member to post in a channel (owner only)\n\
+         \x20 /dm <user> <message>           Send a private message\n\
+         \x20 /help                          Show this help message\n\
+         \x20 /quit                          Exit the application\n"
     );
 }
-
 fn parse_command(line: &str) -> Option<Request> {
     let mut parts = line.splitn(2, ' ');
     let cmd = parts.next()?;
@@ -100,17 +99,28 @@ fn parse_command(line: &str) -> Option<Request> {
             if rest.is_empty() { return None; }
             Some(Request::CreateGroup { name: rest.to_string() })
         }
+        "/createchannel" => {
+            if rest.is_empty() { return None; }
+            Some(Request::CreateChannel { name: rest.to_string() })
+        }
         "/join" => {
             let room_id: u32 = rest.parse().ok()?;
-            Some(Request::JoinGroup { room_id })
+            Some(Request::JoinRoom { room_id })
         }
         "/rooms" => Some(Request::ListRooms),
-        "/group" => {
+        "/msg" => {
             let mut p = rest.splitn(2, ' ');
             let room_id: u32 = p.next()?.parse().ok()?;
             let content = p.next().unwrap_or("").to_string();
             if content.is_empty() { return None; }
-            Some(Request::SendGroup { room_id, content })
+            Some(Request::SendRoom { room_id, content })
+        }
+        "/grant" => {
+            let mut p = rest.splitn(2, ' ');
+            let room_id: u32 = p.next()?.parse().ok()?;
+            let username = p.next()?.to_string();
+            if username.is_empty() { return None; }
+            Some(Request::GrantPost { room_id, username })
         }
         "/dm" => {
             let mut p = rest.splitn(2, ' ');
@@ -127,22 +137,25 @@ fn print_response(resp: Response) {
     match resp {
         Response::Ok { message } => println!("✅ {}", message),
         Response::Error { message } => println!("❌ {}", message),
-        Response::RoomCreated { room_id, name } => {
-            println!("🏠 Group \"{}\" created (id: {})", name, room_id)
+        Response::RoomCreated { room_id, name, kind } => {
+           println!(" {} '{}' created (ID: {})", kind, name, room_id)
         }
         Response::Rooms { rooms } => {
             if rooms.is_empty() {
-                println!("📭 No groups exist yet.");
+               println!(" No groups or channels found.");
             } else {
-                println!("📋 Group list:");
+                println!(" Groups and Channels:");
                 for r in rooms {
-                    println!("   #{} - {} ({} members)", r.id, r.name, r.member_count);
+                    println!(
+    "   #{} [{}] {} — Owner: {} ({} members)",
+    r.id, r.kind, r.name, r.owner, r.member_count
+);
                 }
             }
         }
         Response::Chat { from, room_id, content } => match room_id {
-            Some(id) => println!("💬 [group #{}] {}: {}", id, from, content),
-            None => println!("✉️  (private) {}: {}", from, content),
+            Some(id) => println!(" [#{}] {}: {}", id, from, content),
+            None => println!("  (Private) {}: {}", from, content),
         },
     }
 }
