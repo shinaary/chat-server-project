@@ -1,29 +1,57 @@
+use std::path::PathBuf;
 use std::sync::Arc;
+
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 
 use food_chat::commands::handle_request;
+use food_chat::models::Snapshot;
+use food_chat::persistence::start_autosave;
 use food_chat::protocol::{Request, Response};
 use food_chat::state::AppState;
+use food_chat::storage::{JsonStorage, Storage};
 
 const ADDR: &str = "127.0.0.1:7878";
+const DATA_PATH: &str = "data/state.json";
+const AUTOSAVE_INTERVAL_SECS: u64 = 5;
 
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
-    let listener = TcpListener::bind(ADDR).await?;
-    println!(" Server is listening on {}...", ADDR);
+    let storage = Arc::new(JsonStorage::<Snapshot>::new(PathBuf::from(DATA_PATH)));
 
-    let state = Arc::new(AppState::new());
+    let snapshot = match storage.load() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("⚠️  Could not load saved data ({}); starting with an empty state.", e);
+            Snapshot::default()
+        }
+    };
+    println!(
+        "📂 Loaded {} user(s) and {} room(s) from {}",
+        snapshot.users.len(),
+        snapshot.rooms.len(),
+        DATA_PATH
+    );
+
+    let state = Arc::new(AppState::from_snapshot(snapshot));
+
+    start_autosave(state.clone(), storage.clone(), AUTOSAVE_INTERVAL_SECS);
+
+    let listener = TcpListener::bind(ADDR).await?;
+    println!("🚀 Server listening on {}...", ADDR);
 
     loop {
         let (socket, addr) = listener.accept().await?;
         let state = state.clone();
-       println!("New client connected.");
+        println!("🔌 New connection: {}", addr);
+
         tokio::spawn(async move {
             if let Err(e) = handle_connection(socket, state).await {
-eprintln!(" Connection error with {}: {}", addr, e);            }
-println!("Client {} disconnected.", addr);        });
+                eprintln!("⚠️  Error handling {}: {}", addr, e);
+            }
+            println!("❌ Connection closed: {}", addr);
+        });
     }
 }
 
@@ -33,7 +61,6 @@ async fn handle_connection(socket: TcpStream, state: Arc<AppState>) -> std::io::
 
     let (tx, mut rx) = mpsc::channel::<String>(100);
 
-    // تسک نویسنده: تنها جایی که واقعاً روی این سوکت می‌نویسد.
     tokio::spawn(async move {
         while let Some(line) = rx.recv().await {
             if write_half.write_all(line.as_bytes()).await.is_err() {
@@ -62,9 +89,7 @@ async fn handle_connection(socket: TcpStream, state: Arc<AppState>) -> std::io::
 
         let response = match serde_json::from_str::<Request>(trimmed) {
             Ok(req) => handle_request(req, &state, &mut current_user, &tx).await,
-            Err(_) => Response::Error {
-    message: "Invalid command.".into(),
-},
+            Err(_) => Response::Error { message: "Invalid request".into() },
         };
 
         let json = serde_json::to_string(&response).unwrap_or_default();

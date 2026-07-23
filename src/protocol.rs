@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::models::RoomKind;
+use crate::models::{RoomKind, StoredMessage};
 
 /// هر پیامی که کلاینت به سرور می‌فرستد یکی از این نوع‌هاست.
 /// فیلد "type" در JSON مشخص می‌کند کدام واریانت است (internally tagged).
@@ -11,21 +11,20 @@ pub enum Request {
     Login { username: String, password: String },
     CreateGroup { name: String },
     CreateChannel { name: String },
-    /// عضویت در یک گروه یا دنبال کردن یک کانال (هر دو با یک دستور)
     JoinRoom { room_id: u32 },
     ListRooms,
-    /// ارسال پیام به یک گروه یا کانال. سرور بر اساس نوع فضا و نقش
-    /// کاربر تصمیم می‌گیرد که آیا اجازه دارد یا نه.
     SendRoom { room_id: u32, content: String },
     SendDirect { to: String, content: String },
-    /// فقط مالک کانال می‌تواند این را بفرستد: به یک عضو مجوز ارسال بدهد.
     GrantPost { room_id: u32, username: String },
+    /// دریافت چند پیام آخر یک گروه یا کانال (برای همین، این ویژگی
+    /// دقیقاً در فاز ۴ اضافه شد: بدون ذخیره‌سازی پایدار، تاریخچه‌ای
+    /// برای برگرداندن وجود نداشت).
+    RoomHistory { room_id: u32 },
 }
 
 /// هر پیامی که سرور برمی‌گرداند یکی از این نوع‌هاست. Chat هم برای پاسخ
 /// مستقیم و هم برای پیام‌هایی که از طرف کاربران دیگر push می‌شوند
-/// استفاده می‌شود — کلاینت فرقی بین این دو حالت قائل نیست، فقط هر پیامی
-/// که از سرور می‌رسد را نمایش می‌دهد.
+/// استفاده می‌شود.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum Response {
@@ -34,6 +33,7 @@ pub enum Response {
     RoomCreated { room_id: u32, name: String, kind: RoomKind },
     Rooms { rooms: Vec<RoomInfo> },
     Chat { from: String, room_id: Option<u32>, content: String },
+    History { room_id: u32, messages: Vec<StoredMessage> },
 }
 
 #[derive(Debug, Serialize, Deserialize)]

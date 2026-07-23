@@ -2,7 +2,7 @@
 name = "food_chat"
 version = "0.1.0"
 edition = "2021"
-description = "چت‌سرور بلادرنگ چندکاربره — فاز ۳: کانال و مدیریت مجوز دسترسی"
+description = "Real-time multi-user food-chat server — Phase 4: persistent storage + background autosave"
 
 [lib]
 name = "food_chat"
@@ -17,9 +17,10 @@ name = "client"
 path = "src/bin/client.rs"
 
 [dependencies]
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "io-std"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync" , "io-std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "1"
 sha2 = "0.10"
 rand = "0.8"
+chrono = "0.4"
