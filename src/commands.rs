@@ -1,14 +1,15 @@
 use std::sync::Arc;
+
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use tokio::sync::mpsc;
 
 use crate::auth::{generate_salt, hash_password};
 use crate::errors::AppError;
 use crate::models::{Room, RoomKind, StoredMessage, UserRecord};
-use crate::protocol::{Request, Response, RoomInfo};
+use crate::protocol::{FileTarget, Request, Response, RoomInfo, FILE_CHUNK_SIZE, MAX_FILE_SIZE_BYTES};
 use crate::state::AppState;
+use crate::transfer::PendingUpload;
 
-/// حداکثر تعداد پیامی که با یک درخواست RoomHistory برگردانده می‌شود،
-/// تا خروجی کلاینت بیش از حد طولانی نشود.
 const HISTORY_LIMIT: usize = 20;
 
 pub async fn handle_request(
@@ -16,6 +17,7 @@ pub async fn handle_request(
     state: &Arc<AppState>,
     current_user: &mut Option<String>,
     my_tx: &mpsc::Sender<String>,
+    active_upload: &mut Option<PendingUpload>,
 ) -> Response {
     match req {
         Request::Register { username, password } => handle_register(state, username, password),
@@ -38,6 +40,16 @@ pub async fn handle_request(
             handle_grant_post(state, current_user, room_id, username)
         }
         Request::RoomHistory { room_id } => handle_room_history(state, current_user, room_id),
+
+        Request::FileStart { transfer_id, target, filename, total_size } => {
+            handle_file_start(state, current_user, active_upload, transfer_id, target, filename, total_size)
+        }
+        Request::FileChunk { transfer_id, data_base64 } => {
+            handle_file_chunk(current_user, active_upload, transfer_id, data_base64)
+        }
+        Request::FileEnd { transfer_id } => {
+            handle_file_end(state, current_user, active_upload, transfer_id).await
+        }
     }
 }
 
@@ -61,9 +73,6 @@ fn handle_register(state: &Arc<AppState>, username: String, password: String) ->
     Response::Ok { message: format!("Registered \"{}\" successfully. You can now log in.", username) }
 }
 
-/// ورود کاربر. این تابع async است چون پس از ورود موفق، اگر پیام خصوصی
-/// معلقی برای این کاربر ذخیره شده باشد (از زمانی که آفلاین بوده)، همان
-/// لحظه برایش تحویل داده می‌شود.
 async fn handle_login(
     state: &Arc<AppState>,
     current_user: &mut Option<String>,
@@ -94,7 +103,6 @@ async fn handle_login(
 
     *current_user = Some(username.clone());
 
-    // تحویل پیام‌های خصوصیِ معلق (از زمانی که این کاربر آفلاین بوده)
     let queued = state.pending_dm.write().unwrap().remove(&username);
     if let Some(messages) = queued {
         for m in messages {
@@ -195,8 +203,6 @@ async fn handle_send_room(
             .collect()
     };
 
-    // پیام در تاریخچه‌ی این اتاق هم ذخیره می‌شود تا کاربرانی که بعداً
-    // عضو می‌شوند یا دوباره وصل می‌شوند بتوانند با /history آن را ببینند.
     {
         let mut history = state.room_messages.write().unwrap();
         let entry = history.entry(room_id).or_default();
@@ -216,9 +222,6 @@ async fn handle_send_room(
     Response::Ok { message: "Message sent.".into() }
 }
 
-/// اگر گیرنده آنلاین باشد، پیام بلادرنگ تحویل داده می‌شود؛ در غیر این
-/// صورت در صف pending_dm ذخیره می‌شود و هنگام ورود بعدی او تحویل داده
-/// خواهد شد (به‌جای رد شدن ساده مثل فاز ۲).
 async fn handle_send_direct(
     state: &Arc<AppState>,
     current_user: &Option<String>,
@@ -297,6 +300,190 @@ fn handle_room_history(state: &Arc<AppState>, current_user: &Option<String>, roo
         .unwrap_or_default();
 
     Response::History { room_id, messages }
+}
+
+/// شروع یک انتقال فایل. مقصد (گروه/کانال یا کاربر) از همین حالا اعتبارسنجی
+/// می‌شود تا اگر مجوز نداری، اصلاً وقتت را صرف فرستادن تکه‌ها نکنی.
+fn handle_file_start(
+    state: &Arc<AppState>,
+    current_user: &Option<String>,
+    active_upload: &mut Option<PendingUpload>,
+    transfer_id: u32,
+    target: FileTarget,
+    filename: String,
+    total_size: u64,
+) -> Response {
+    let Some(username) = current_user else { return err(AppError::NotLoggedIn) };
+
+    if total_size > MAX_FILE_SIZE_BYTES {
+        return Response::Error {
+            message: format!("File too large: max allowed size is {} MB", MAX_FILE_SIZE_BYTES / (1024 * 1024)),
+        };
+    }
+    if active_upload.is_some() {
+        return Response::Error {
+            message: "Another file transfer is already in progress on this connection".into(),
+        };
+    }
+
+    match &target {
+        FileTarget::Room(room_id) => {
+            let rooms = state.rooms.read().unwrap();
+            let Some(room) = rooms.get(room_id) else { return err(AppError::RoomNotFound(*room_id)) };
+            if !room.members.iter().any(|m| m == username) {
+                return err(AppError::NotAMember);
+            }
+            if !room.can_post(username) {
+                return err(AppError::PermissionDenied);
+            }
+        }
+        FileTarget::User(to) => {
+            if !state.users.read().unwrap().contains_key(to) {
+                return err(AppError::UserUnavailable(to.clone()));
+            }
+        }
+    }
+
+    *active_upload = Some(PendingUpload {
+        transfer_id,
+        filename,
+        target,
+        buffer: Vec::with_capacity(total_size.min(1_000_000) as usize),
+        total_size,
+    });
+
+    Response::Ok { message: format!("File transfer {} started; send chunks now.", transfer_id) }
+}
+
+fn handle_file_chunk(
+    current_user: &Option<String>,
+    active_upload: &mut Option<PendingUpload>,
+    transfer_id: u32,
+    data_base64: String,
+) -> Response {
+    if current_user.is_none() {
+        return err(AppError::NotLoggedIn);
+    }
+    let Some(upload) = active_upload else {
+        return Response::Error { message: "No active file transfer; send FileStart first".into() };
+    };
+    if upload.transfer_id != transfer_id {
+        return Response::Error { message: "Unknown transfer id".into() };
+    }
+
+    let bytes = match STANDARD.decode(data_base64.as_bytes()) {
+        Ok(b) => b,
+        Err(_) => return Response::Error { message: "Invalid chunk data".into() },
+    };
+    upload.buffer.extend_from_slice(&bytes);
+
+    if upload.buffer.len() as u64 > upload.total_size {
+        *active_upload = None;
+        return Response::Error { message: "Received more data than declared; transfer aborted".into() };
+    }
+
+    Response::Ok {
+        message: format!("Chunk received ({}/{} bytes)", upload.buffer.len(), upload.total_size),
+    }
+}
+
+/// پایان انتقال: بایت‌ها را که کامل شدن تأیید می‌کند، سپس همان بایت‌ها را
+/// دوباره به تکه‌های تازه تقسیم و به گیرنده(های) آنلاین push می‌کند.
+/// اگر هیچ گیرنده‌ای آنلاین نباشد، فایل تحویل داده نمی‌شود — این یک
+/// محدودیت شناخته‌شده است (برخلاف DM متنی که در فاز ۴ در صف می‌ماند).
+async fn handle_file_end(
+    state: &Arc<AppState>,
+    current_user: &Option<String>,
+    active_upload: &mut Option<PendingUpload>,
+    transfer_id: u32,
+) -> Response {
+    let Some(username) = current_user else { return err(AppError::NotLoggedIn) };
+
+    let Some(upload) = active_upload.take() else {
+        return Response::Error { message: "No active file transfer to finish".into() };
+    };
+    if upload.transfer_id != transfer_id {
+        *active_upload = Some(upload);
+        return Response::Error { message: "Unknown transfer id".into() };
+    }
+    if upload.buffer.len() as u64 != upload.total_size {
+        return Response::Error {
+            message: format!(
+                "Incomplete transfer: received {} of {} bytes",
+                upload.buffer.len(),
+                upload.total_size
+            ),
+        };
+    }
+
+    let recipients: Vec<mpsc::Sender<String>> = match &upload.target {
+        FileTarget::Room(room_id) => {
+            let rooms = state.rooms.read().unwrap();
+            let online = state.online.read().unwrap();
+            rooms
+                .get(room_id)
+                .map(|room| {
+                    room.members
+                        .iter()
+                        .filter(|m| *m != username)
+                        .filter_map(|m| online.get(m).cloned())
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
+        FileTarget::User(to) => {
+            let online = state.online.read().unwrap();
+            online.get(to).cloned().into_iter().collect()
+        }
+    };
+
+    if recipients.is_empty() {
+        return Response::Ok {
+            message: format!(
+                "File \"{}\" uploaded, but recipient(s) are currently offline; it was not delivered.",
+                upload.filename
+            ),
+        };
+    }
+
+    let room_id = match upload.target {
+        FileTarget::Room(id) => Some(id),
+        FileTarget::User(_) => None,
+    };
+
+    let start_payload = Response::FileIncomingStart {
+        transfer_id: upload.transfer_id,
+        from: username.clone(),
+        filename: upload.filename.clone(),
+        total_size: upload.total_size,
+        room_id,
+    };
+    let start_json = serde_json::to_string(&start_payload).unwrap_or_default();
+
+    let chunk_jsons: Vec<String> = upload
+        .buffer
+        .chunks(FILE_CHUNK_SIZE)
+        .map(|chunk| {
+            let payload = Response::FileChunk { transfer_id: upload.transfer_id, data_base64: STANDARD.encode(chunk) };
+            serde_json::to_string(&payload).unwrap_or_default()
+        })
+        .collect();
+
+    let end_payload = Response::FileIncomingEnd { transfer_id: upload.transfer_id };
+    let end_json = serde_json::to_string(&end_payload).unwrap_or_default();
+
+    let recipient_count = recipients.len();
+    for tx in recipients {
+        let _ = tx.send(start_json.clone()).await;
+        for c in &chunk_jsons {
+            let _ = tx.send(c.clone()).await;
+        }
+        let _ = tx.send(end_json.clone()).await;
+    }
+
+    Response::Ok {
+        message: format!("File \"{}\" sent to {} recipient(s).", upload.filename, recipient_count),
+    }
 }
 
 fn err(e: AppError) -> Response {

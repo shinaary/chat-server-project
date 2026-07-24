@@ -1,9 +1,22 @@
+use std::collections::HashMap;
+use std::path::Path;
+
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::tcp::OwnedWriteHalf;
 use tokio::net::TcpStream;
 
-use food_chat::protocol::{Request, Response};
+use food_chat::protocol::{FileTarget, Request, Response, FILE_CHUNK_SIZE, MAX_FILE_SIZE_BYTES};
 
 const SERVER_ADDR: &str = "127.0.0.1:7878";
+const DOWNLOADS_DIR: &str = "downloads";
+
+/// فایلی که در حال دریافت است: چند تکه (chunk) پشت‌سرهم می‌رسند و اینجا
+/// جمع می‌شوند تا وقتی FileIncomingEnd برسد و کل فایل روی دیسک نوشته شود.
+struct IncomingFile {
+    filename: String,
+    buffer: Vec<u8>,
+}
 
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
@@ -17,6 +30,7 @@ async fn main() -> std::io::Result<()> {
 
     let mut user_input = String::new();
     let mut server_line = String::new();
+    let mut incoming: HashMap<u32, IncomingFile> = HashMap::new();
 
     loop {
         user_input.clear();
@@ -32,6 +46,15 @@ async fn main() -> std::io::Result<()> {
                 if trimmed.is_empty() { continue; }
                 if trimmed == "/quit" { break; }
                 if trimmed == "/help" { print_help(); continue; }
+
+                if let Some(rest) = trimmed.strip_prefix("/roomfile ") {
+                    handle_send_file_command(&mut write_half, rest, true).await?;
+                    continue;
+                }
+                if let Some(rest) = trimmed.strip_prefix("/dmfile ") {
+                    handle_send_file_command(&mut write_half, rest, false).await?;
+                    continue;
+                }
 
                 match parse_command(trimmed) {
                     Some(req) => {
@@ -50,7 +73,7 @@ async fn main() -> std::io::Result<()> {
                     break;
                 }
                 match serde_json::from_str::<Response>(server_line.trim()) {
-                    Ok(resp) => print_response(resp),
+                    Ok(resp) => handle_response(resp, &mut incoming),
                     Err(_) => println!("⚠️  Invalid response received from server."),
                 }
                 server_line.clear();
@@ -58,6 +81,82 @@ async fn main() -> std::io::Result<()> {
         }
     }
 
+    Ok(())
+}
+
+/// دستور /roomfile یا /dmfile را پارس می‌کند و در صورت معتبر بودن، کل
+/// فرآیند سه‌مرحله‌ای FileStart/FileChunk×N/FileEnd را اجرا می‌کند.
+async fn handle_send_file_command(
+    write_half: &mut OwnedWriteHalf,
+    rest: &str,
+    is_room: bool,
+) -> std::io::Result<()> {
+    let mut parts = rest.splitn(2, ' ');
+    let (Some(target_str), Some(path)) = (parts.next(), parts.next()) else {
+        if is_room {
+            println!("❓ Usage: /roomfile <room_id> <path>");
+        } else {
+            println!("❓ Usage: /dmfile <username> <path>");
+        }
+        return Ok(());
+    };
+
+    let target = if is_room {
+        match target_str.parse::<u32>() {
+            Ok(id) => FileTarget::Room(id),
+            Err(_) => {
+                println!("❓ Invalid room id.");
+                return Ok(());
+            }
+        }
+    } else {
+        FileTarget::User(target_str.to_string())
+    };
+
+    send_file(write_half, target, path).await
+}
+
+async fn send_file(write_half: &mut OwnedWriteHalf, target: FileTarget, path: &str) -> std::io::Result<()> {
+    let file_path = Path::new(path);
+    let data = match std::fs::read(file_path) {
+        Ok(d) => d,
+        Err(e) => {
+            println!("⚠️  Could not read file \"{}\": {}", path, e);
+            return Ok(());
+        }
+    };
+
+    if data.len() as u64 > MAX_FILE_SIZE_BYTES {
+        println!("❌ File too large: max allowed size is {} MB", MAX_FILE_SIZE_BYTES / (1024 * 1024));
+        return Ok(());
+    }
+
+    let filename = file_path
+        .file_name()
+        .map(|f| f.to_string_lossy().to_string())
+        .unwrap_or_else(|| "file".to_string());
+    let transfer_id: u32 = rand::random();
+
+    write_request(
+        write_half,
+        &Request::FileStart { transfer_id, target, filename: filename.clone(), total_size: data.len() as u64 },
+    )
+    .await?;
+
+    for chunk in data.chunks(FILE_CHUNK_SIZE) {
+        write_request(write_half, &Request::FileChunk { transfer_id, data_base64: STANDARD.encode(chunk) }).await?;
+    }
+
+    write_request(write_half, &Request::FileEnd { transfer_id }).await?;
+
+    println!("📤 Sending \"{}\" ({} bytes)...", filename, data.len());
+    Ok(())
+}
+
+async fn write_request(write_half: &mut OwnedWriteHalf, req: &Request) -> std::io::Result<()> {
+    let json = serde_json::to_string(req).unwrap_or_default();
+    write_half.write_all(json.as_bytes()).await?;
+    write_half.write_all(b"\n").await?;
     Ok(())
 }
 
@@ -74,8 +173,12 @@ fn print_help() {
          \x20 /history <room_id>             Show the last messages of a room\n\
          \x20 /grant <room_id> <user>        (channel owner only) grant posting permission\n\
          \x20 /dm <user> <text>              Send a direct message (queued if user is offline)\n\
+         \x20 /roomfile <room_id> <path>     Send a local file to a group or channel\n\
+         \x20 /dmfile <user> <path>          Send a local file directly to a user\n\
          \x20 /help                          Show this help\n\
-         \x20 /quit                          Quit\n"
+         \x20 /quit                          Quit\n\
+         \x20 Received files are saved under ./{}/\n",
+        DOWNLOADS_DIR
     );
 }
 
@@ -139,7 +242,7 @@ fn parse_command(line: &str) -> Option<Request> {
     }
 }
 
-fn print_response(resp: Response) {
+fn handle_response(resp: Response, incoming: &mut HashMap<u32, IncomingFile>) {
     match resp {
         Response::Ok { message } => println!("✅ {}", message),
         Response::Error { message } => println!("❌ {}", message),
@@ -170,6 +273,35 @@ fn print_response(resp: Response) {
                 println!("🕘 Last messages in room #{}:", room_id);
                 for m in messages {
                     println!("   [{}] {}: {}", m.timestamp, m.from, m.content);
+                }
+            }
+        }
+
+        Response::FileIncomingStart { transfer_id, from, filename, total_size, room_id } => {
+            let where_str = match room_id {
+                Some(id) => format!(" in room #{}", id),
+                None => " (direct)".to_string(),
+            };
+            println!("📥 Incoming file \"{}\" from {}{} ({} bytes)...", filename, from, where_str, total_size);
+            incoming.insert(transfer_id, IncomingFile { filename, buffer: Vec::with_capacity(total_size as usize) });
+        }
+        Response::FileChunk { transfer_id, data_base64 } => {
+            if let Some(file) = incoming.get_mut(&transfer_id) {
+                if let Ok(bytes) = STANDARD.decode(data_base64.as_bytes()) {
+                    file.buffer.extend_from_slice(&bytes);
+                }
+            }
+        }
+        Response::FileIncomingEnd { transfer_id } => {
+            if let Some(file) = incoming.remove(&transfer_id) {
+                if let Err(e) = std::fs::create_dir_all(DOWNLOADS_DIR) {
+                    println!("⚠️  Could not create downloads folder: {}", e);
+                    return;
+                }
+                let path = Path::new(DOWNLOADS_DIR).join(&file.filename);
+                match std::fs::write(&path, &file.buffer) {
+                    Ok(_) => println!("✅ File saved to {}", path.display()),
+                    Err(e) => println!("⚠️  Failed to save file: {}", e),
                 }
             }
         }

@@ -6,10 +6,6 @@ use serde::{de::DeserializeOwned, Serialize};
 
 use crate::errors::AppResult;
 
-/// انتزاع ذخیره‌سازی، جنریک روی نوع T. برخلاف پروژه‌های قبلی که این
-/// تریت روی Vec<T> (لیستی از رکوردها) کار می‌کرد، اینجا کل T یک آبجکت
-/// واحد (اینجا Snapshot) است — چون بخش‌های مختلف وضعیت سرور به‌هم
-/// وابسته‌اند و باید همیشه با هم و به‌صورت یک‌جا ذخیره/بازیابی شوند.
 pub trait Storage<T> {
     fn load(&self) -> AppResult<T>;
     fn save(&self, data: &T) -> AppResult<()>;

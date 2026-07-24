@@ -37,14 +37,10 @@ pub struct Room {
     pub kind: RoomKind,
     pub owner: String,
     pub members: Vec<String>,
-    /// فقط برای Channel معنا دارد: زیرمجموعه‌ای از members که مجوز
-    /// ارسال پیام دارند.
     pub posters: Vec<String>,
 }
 
 impl Room {
-    /// قانون مجوز ارسال دقیقاً همین‌جا، کنار خودِ داده، تعریف شده است
-    /// (الگوی Information Expert).
     pub fn can_post(&self, username: &str) -> bool {
         match self.kind {
             RoomKind::Group => self.members.iter().any(|m| m == username),
@@ -55,8 +51,6 @@ impl Room {
     }
 }
 
-/// یک پیام ذخیره‌شده — چه در تاریخچه‌ی یک گروه/کانال، چه در صف پیام‌های
-/// خصوصیِ در انتظار تحویل به یک کاربر آفلاین.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredMessage {
     pub from: String,
@@ -74,11 +68,6 @@ impl StoredMessage {
     }
 }
 
-/// یک «عکس فوری» کامل از داده‌های سرور که روی دیسک ذخیره و از روی آن
-/// بازیابی می‌شود. برخلاف پروژه‌های قبلی که Storage<T> روی یک لیست از
-/// رکوردها کار می‌کرد، اینجا کل وضعیت سرور یک‌جا (اتمیک) ذخیره می‌شود؛
-/// چون بخش‌های مختلف state (کاربران، اتاق‌ها، پیام‌ها) به هم وابسته‌اند
-/// و باید همیشه با هم سازگار بمانند.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Snapshot {
     pub users: HashMap<String, UserRecord>,

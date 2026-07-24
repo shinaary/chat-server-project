@@ -11,6 +11,7 @@ use food_chat::persistence::start_autosave;
 use food_chat::protocol::{Request, Response};
 use food_chat::state::AppState;
 use food_chat::storage::{JsonStorage, Storage};
+use food_chat::transfer::PendingUpload;
 
 const ADDR: &str = "127.0.0.1:7878";
 const DATA_PATH: &str = "data/state.json";
@@ -73,6 +74,10 @@ async fn handle_connection(socket: TcpStream, state: Arc<AppState>) -> std::io::
     });
 
     let mut current_user: Option<String> = None;
+    // هر اتصال حداکثر یک انتقال فایل فعال دارد؛ این متغیر محلی همان
+    // وضعیت را بین درخواست‌های پیاپی FileStart/FileChunk/FileEnd همین
+    // یک کلاینت نگه می‌دارد.
+    let mut active_upload: Option<PendingUpload> = None;
     let mut line = String::new();
 
     loop {
@@ -88,7 +93,7 @@ async fn handle_connection(socket: TcpStream, state: Arc<AppState>) -> std::io::
         }
 
         let response = match serde_json::from_str::<Request>(trimmed) {
-            Ok(req) => handle_request(req, &state, &mut current_user, &tx).await,
+            Ok(req) => handle_request(req, &state, &mut current_user, &tx, &mut active_upload).await,
             Err(_) => Response::Error { message: "Invalid request".into() },
         };
 

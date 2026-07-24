@@ -6,3 +6,4 @@ pub mod persistence;
 pub mod protocol;
 pub mod state;
 pub mod storage;
+pub mod transfer;

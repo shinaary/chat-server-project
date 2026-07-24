@@ -4,16 +4,9 @@ use tokio::sync::mpsc;
 
 use crate::models::{Room, Snapshot, StoredMessage, UserRecord};
 
-/// وضعیت مشترک سرور که بین همه‌ی اتصالات هم‌زمان به اشتراک گذاشته
-/// می‌شود. از std::sync::RwLock استفاده شده (نه tokio::sync::RwLock)
-/// چون هر بار فقط برای یک عملیات سریع و سنکرون قفل می‌شود و هرگز حین
-/// نگه‌داشتن لاک از await استفاده نمی‌کنیم.
 pub struct AppState {
     pub users: RwLock<HashMap<String, UserRecord>>,
     pub rooms: RwLock<HashMap<u32, Room>>,
-    /// کاربرانی که هم‌اکنون وارد شده‌اند. این فیلد عمداً در Snapshot
-    /// ذخیره نمی‌شود؛ وضعیت آنلاین‌بودن معنایی برای «بعد از ری‌استارت
-    /// سرور» ندارد.
     pub online: RwLock<HashMap<String, mpsc::Sender<String>>>,
     pub next_room_id: RwLock<u32>,
     pub room_messages: RwLock<HashMap<u32, Vec<StoredMessage>>>,
@@ -21,8 +14,6 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// سرور را از یک Snapshot بازیابی‌شده از دیسک می‌سازد (یا از یک
-    /// Snapshot پیش‌فرض و خالی، اگر این اولین اجرای سرور باشد).
     pub fn from_snapshot(snapshot: Snapshot) -> Self {
         AppState {
             users: RwLock::new(snapshot.users),
@@ -34,9 +25,6 @@ impl AppState {
         }
     }
 
-    /// یک عکس فوری سازگار از وضعیت فعلی سرور می‌سازد (برای ذخیره‌سازی
-    /// دوره‌ای توسط ترد پس‌زمینه). هر فیلد جداگانه و به‌سرعت قفل و کپی
-    /// می‌شود؛ کل عملیات هرگز طولانی یا async نیست.
     pub fn to_snapshot(&self) -> Snapshot {
         Snapshot {
             users: self.users.read().unwrap().clone(),

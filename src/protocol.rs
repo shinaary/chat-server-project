@@ -2,8 +2,19 @@ use serde::{Deserialize, Serialize};
 
 use crate::models::{RoomKind, StoredMessage};
 
+/// حداکثر حجم مجاز فایل: ۱۰ مگابایت.
+pub const MAX_FILE_SIZE_BYTES: u64 = 10 * 1024 * 1024;
+/// اندازه‌ی هر تکه (chunk) هنگام انتقال فایل، بر حسب بایت.
+pub const FILE_CHUNK_SIZE: usize = 4096;
+
+/// مقصد یک فایل ارسالی: یک گروه/کانال یا یک کاربر مشخص (DM).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum FileTarget {
+    Room(u32),
+    User(String),
+}
+
 /// هر پیامی که کلاینت به سرور می‌فرستد یکی از این نوع‌هاست.
-/// فیلد "type" در JSON مشخص می‌کند کدام واریانت است (internally tagged).
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum Request {
@@ -16,15 +27,19 @@ pub enum Request {
     SendRoom { room_id: u32, content: String },
     SendDirect { to: String, content: String },
     GrantPost { room_id: u32, username: String },
-    /// دریافت چند پیام آخر یک گروه یا کانال (برای همین، این ویژگی
-    /// دقیقاً در فاز ۴ اضافه شد: بدون ذخیره‌سازی پایدار، تاریخچه‌ای
-    /// برای برگرداندن وجود نداشت).
     RoomHistory { room_id: u32 },
+
+    /// شروع یک انتقال فایل جدید. transfer_id توسط خودِ کلاینت تولید
+    /// می‌شود (نه سرور) تا نیازی به رفت‌وبرگشت شبکه قبل از فرستادن
+    /// تکه‌ها نباشد.
+    FileStart { transfer_id: u32, target: FileTarget, filename: String, total_size: u64 },
+    /// یک تکه از فایل، به‌صورت base64.
+    FileChunk { transfer_id: u32, data_base64: String },
+    /// پایان انتقال؛ سرور از اینجا بررسی می‌کند که همه‌ی بایت‌ها رسیده‌اند.
+    FileEnd { transfer_id: u32 },
 }
 
-/// هر پیامی که سرور برمی‌گرداند یکی از این نوع‌هاست. Chat هم برای پاسخ
-/// مستقیم و هم برای پیام‌هایی که از طرف کاربران دیگر push می‌شوند
-/// استفاده می‌شود.
+/// هر پیامی که سرور برمی‌گرداند یکی از این نوع‌هاست.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum Response {
@@ -34,6 +49,18 @@ pub enum Response {
     Rooms { rooms: Vec<RoomInfo> },
     Chat { from: String, room_id: Option<u32>, content: String },
     History { room_id: u32, messages: Vec<StoredMessage> },
+
+    /// به گیرنده(های) آنلاین فرستاده می‌شود تا بدانند یک فایل جدید در
+    /// راه است و باید شروع به جمع‌آوری تکه‌ها کنند.
+    FileIncomingStart {
+        transfer_id: u32,
+        from: String,
+        filename: String,
+        total_size: u64,
+        room_id: Option<u32>,
+    },
+    FileChunk { transfer_id: u32, data_base64: String },
+    FileIncomingEnd { transfer_id: u32 },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
