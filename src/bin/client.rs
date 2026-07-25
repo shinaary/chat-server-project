@@ -10,9 +10,8 @@ use food_chat::protocol::{FileTarget, Request, Response, FILE_CHUNK_SIZE, MAX_FI
 
 const SERVER_ADDR: &str = "127.0.0.1:7878";
 const DOWNLOADS_DIR: &str = "downloads";
+const MAX_VOICE_SECONDS: u32 = 30;
 
-/// فایلی که در حال دریافت است: چند تکه (chunk) پشت‌سرهم می‌رسند و اینجا
-/// جمع می‌شوند تا وقتی FileIncomingEnd برسد و کل فایل روی دیسک نوشته شود.
 struct IncomingFile {
     filename: String,
     buffer: Vec<u8>,
@@ -55,6 +54,18 @@ async fn main() -> std::io::Result<()> {
                     handle_send_file_command(&mut write_half, rest, false).await?;
                     continue;
                 }
+                if let Some(rest) = trimmed.strip_prefix("/voiceroom ") {
+                    handle_voice_command(&mut write_half, rest, true).await?;
+                    continue;
+                }
+                if let Some(rest) = trimmed.strip_prefix("/voicedm ") {
+                    handle_voice_command(&mut write_half, rest, false).await?;
+                    continue;
+                }
+                if let Some(path) = trimmed.strip_prefix("/play ") {
+                    handle_play_command(path.trim()).await;
+                    continue;
+                }
 
                 match parse_command(trimmed) {
                     Some(req) => {
@@ -84,8 +95,6 @@ async fn main() -> std::io::Result<()> {
     Ok(())
 }
 
-/// دستور /roomfile یا /dmfile را پارس می‌کند و در صورت معتبر بودن، کل
-/// فرآیند سه‌مرحله‌ای FileStart/FileChunk×N/FileEnd را اجرا می‌کند.
 async fn handle_send_file_command(
     write_half: &mut OwnedWriteHalf,
     rest: &str,
@@ -101,19 +110,89 @@ async fn handle_send_file_command(
         return Ok(());
     };
 
-    let target = if is_room {
-        match target_str.parse::<u32>() {
-            Ok(id) => FileTarget::Room(id),
-            Err(_) => {
-                println!("❓ Invalid room id.");
-                return Ok(());
-            }
-        }
-    } else {
-        FileTarget::User(target_str.to_string())
+    let target = match resolve_target(target_str, is_room) {
+        Some(t) => t,
+        None => return Ok(()),
     };
 
     send_file(write_half, target, path).await
+}
+
+/// ضبط صدا برای N ثانیه و ارسال خودکار آن به‌عنوان فایل صوتی. ضبط روی
+/// یک ترد جدا (spawn_blocking) انجام می‌شود تا runtime کلاینت را در آن
+/// چند ثانیه بلاک نکند.
+async fn handle_voice_command(write_half: &mut OwnedWriteHalf, rest: &str, is_room: bool) -> std::io::Result<()> {
+    let mut parts = rest.splitn(2, ' ');
+    let (Some(target_str), Some(secs_str)) = (parts.next(), parts.next()) else {
+        if is_room {
+            println!("❓ Usage: /voiceroom <room_id> <seconds>");
+        } else {
+            println!("❓ Usage: /voicedm <username> <seconds>");
+        }
+        return Ok(());
+    };
+
+    let Ok(seconds) = secs_str.trim().parse::<u32>() else {
+        println!("❓ Invalid duration.");
+        return Ok(());
+    };
+    if seconds == 0 || seconds > MAX_VOICE_SECONDS {
+        println!("❓ Duration must be between 1 and {} seconds.", MAX_VOICE_SECONDS);
+        return Ok(());
+    }
+
+    let target = match resolve_target(target_str, is_room) {
+        Some(t) => t,
+        None => return Ok(()),
+    };
+
+    let temp_path = std::env::temp_dir().join(format!("voice_{}.wav", rand::random::<u32>()));
+    println!("🎙️  Recording for {} second(s)... speak now.", seconds);
+
+    let record_path = temp_path.clone();
+    let record_result =
+        tokio::task::spawn_blocking(move || food_chat::audio::record_to_wav(&record_path, seconds)).await;
+
+    match record_result {
+        Ok(Ok(())) => {
+            println!("🎙️  Recording finished. Sending...");
+            send_file(write_half, target, &temp_path.to_string_lossy()).await?;
+            let _ = std::fs::remove_file(&temp_path);
+        }
+        Ok(Err(e)) => println!("⚠️  Recording failed: {}", e),
+        Err(e) => println!("⚠️  Recording task panicked: {}", e),
+    }
+
+    Ok(())
+}
+
+async fn handle_play_command(path: &str) {
+    if path.is_empty() {
+        println!("❓ Usage: /play <path>");
+        return;
+    }
+    println!("🔊 Playing {}...", path);
+    let path_owned = path.to_string();
+    let result = tokio::task::spawn_blocking(move || food_chat::audio::play_wav(Path::new(&path_owned))).await;
+    match result {
+        Ok(Ok(())) => println!("✅ Playback finished."),
+        Ok(Err(e)) => println!("⚠️  Playback failed: {}", e),
+        Err(e) => println!("⚠️  Playback task panicked: {}", e),
+    }
+}
+
+fn resolve_target(target_str: &str, is_room: bool) -> Option<FileTarget> {
+    if is_room {
+        match target_str.parse::<u32>() {
+            Ok(id) => Some(FileTarget::Room(id)),
+            Err(_) => {
+                println!("❓ Invalid room id.");
+                None
+            }
+        }
+    } else {
+        Some(FileTarget::User(target_str.to_string()))
+    }
 }
 
 async fn send_file(write_half: &mut OwnedWriteHalf, target: FileTarget, path: &str) -> std::io::Result<()> {
@@ -175,6 +254,9 @@ fn print_help() {
          \x20 /dm <user> <text>              Send a direct message (queued if user is offline)\n\
          \x20 /roomfile <room_id> <path>     Send a local file to a group or channel\n\
          \x20 /dmfile <user> <path>          Send a local file directly to a user\n\
+         \x20 /voiceroom <room_id> <secs>    Record a voice message and send it to a room\n\
+         \x20 /voicedm <user> <secs>         Record a voice message and send it to a user\n\
+         \x20 /play <path>                   Play a local WAV file (e.g. a received voice message)\n\
          \x20 /help                          Show this help\n\
          \x20 /quit                          Quit\n\
          \x20 Received files are saved under ./{}/\n",
@@ -300,7 +382,12 @@ fn handle_response(resp: Response, incoming: &mut HashMap<u32, IncomingFile>) {
                 }
                 let path = Path::new(DOWNLOADS_DIR).join(&file.filename);
                 match std::fs::write(&path, &file.buffer) {
-                    Ok(_) => println!("✅ File saved to {}", path.display()),
+                    Ok(_) => {
+                        println!("✅ File saved to {}", path.display());
+                        if file.filename.to_lowercase().ends_with(".wav") {
+                            println!("🔊 This looks like a voice message — play it with: /play {}", path.display());
+                        }
+                    }
                     Err(e) => println!("⚠️  Failed to save file: {}", e),
                 }
             }
