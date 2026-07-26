@@ -29,17 +29,15 @@ pub enum Request {
     GrantPost { room_id: u32, username: String },
     RoomHistory { room_id: u32 },
 
-    /// شروع یک انتقال فایل جدید. transfer_id توسط خودِ کلاینت تولید
-    /// می‌شود (نه سرور) تا نیازی به رفت‌وبرگشت شبکه قبل از فرستادن
-    /// تکه‌ها نباشد.
+    
     FileStart { transfer_id: u32, target: FileTarget, filename: String, total_size: u64 },
-    /// یک تکه از فایل، به‌صورت base64.
+    
     FileChunk { transfer_id: u32, data_base64: String },
-    /// پایان انتقال؛ سرور از اینجا بررسی می‌کند که همه‌ی بایت‌ها رسیده‌اند.
+  
     FileEnd { transfer_id: u32 },
 }
 
-/// هر پیامی که سرور برمی‌گرداند یکی از این نوع‌هاست.
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum Response {
@@ -50,8 +48,7 @@ pub enum Response {
     Chat { from: String, room_id: Option<u32>, content: String },
     History { room_id: u32, messages: Vec<StoredMessage> },
 
-    /// به گیرنده(های) آنلاین فرستاده می‌شود تا بدانند یک فایل جدید در
-    /// راه است و باید شروع به جمع‌آوری تکه‌ها کنند.
+    
     FileIncomingStart {
         transfer_id: u32,
         from: String,

@@ -2,8 +2,7 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-/// اطلاعات ذخیره‌شده‌ی هر کاربر. رمز عبور هرگز به‌صورت متن ساده نگه‌داری
-/// نمی‌شود؛ فقط هش آن (به همراه salt مخصوص خودش) ذخیره می‌شود.
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserRecord {
     pub username: String,
@@ -11,9 +10,7 @@ pub struct UserRecord {
     pub salt: String,
 }
 
-/// نوع فضای گفتگو. Group: همه‌ی اعضا اجازه‌ی ارسال دارند.
-/// Channel: فقط مالک و کاربرانی که صراحتاً مجوز گرفته‌اند اجازه‌ی ارسال
-/// دارند؛ بقیه‌ی اعضا فقط می‌خوانند.
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RoomKind {
     Group,

@@ -1,12 +1,3 @@
-//! ضبط و پخش پیام صوتی. این ماژول فقط توسط کلاینت استفاده می‌شود
-//! (سرور هرگز مستقیماً با میکروفون/بلندگو کار نمی‌کند)، اما برای
-//! سادگی ساختار پروژه در همان کتابخانه‌ی مشترک قرار گرفته است.
-//!
-//! نکته‌ی مهم: توابع این ماژول کاملاً sync و blocking هستند (نه async)
-//! چون stream های cpal معمولاً روی پلتفرم‌های مختلف Send نیستند و باید
-//! از ابتدا تا انتها روی یک ترد ساخته و مصرف شوند. برای همین، هر جا این
-//! توابع از کلاینت (که async است) صدا زده می‌شوند، باید داخل
-//! tokio::task::spawn_blocking اجرا شوند تا runtime را بلاک نکنند.
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -14,8 +5,7 @@ use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
-/// از میکروفون پیش‌فرض سیستم به مدت `seconds` ثانیه ضبط می‌کند و نتیجه
-/// را به‌صورت یک فایل WAV در مسیر `path` ذخیره می‌کند.
+
 pub fn record_to_wav(path: &Path, seconds: u32) -> Result<(), String> {
     let host = cpal::default_host();
     let device = host
@@ -86,8 +76,6 @@ fn write_wav(path: &Path, samples: &[f32], sample_rate: u32, channels: u16) -> R
     Ok(())
 }
 
-/// یک فایل WAV را روی بلندگوی پیش‌فرض سیستم پخش می‌کند و تا پایان پخش
-/// صبر می‌کند.
 pub fn play_wav(path: &Path) -> Result<(), String> {
     let mut reader = hound::WavReader::open(path).map_err(|e| format!("Could not open WAV file: {}", e))?;
     let spec = reader.spec();
@@ -143,7 +131,7 @@ pub fn play_wav(path: &Path) -> Result<(), String> {
     .map_err(|e| format!("Could not build output stream: {}", e))?;
 
     stream.play().map_err(|e| format!("Could not start playback: {}", e))?;
-    // کمی بیشتر از مدت واقعی صبر می‌کنیم تا بافر خروجی هم کامل تخلیه شود.
+  
     std::thread::sleep(Duration::from_secs_f32(duration_secs + 0.3));
     drop(stream);
 
